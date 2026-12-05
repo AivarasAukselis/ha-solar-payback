@@ -79,8 +79,9 @@ divide by 1.21).
 
 | Field | Meaning | Default |
 |---|---|---|
-| `percent` | Bonus percentage, e.g. `10` | required |
+| `percent` | Bonus percentage, e.g. `10` | `0` (needs `percent` and/or `fixed`) |
 | `of` | `market` (spot price) or `market_plus_credit` (spot + `feed_in_credit`) | `market` |
+| `fixed` | Fixed EUR/kWh (excl. VAT) paid only while the rule applies; the percentage is also taken over it | `0` |
 | `from` / `until` | Daily window: `'HH:MM'`, `sunrise` or `sunset` (may wrap midnight) | all day |
 | `max_kwh_per_year` | Cap per calendar year | none |
 | `only_positive` | Only when the basis is above zero | `true` |
@@ -102,19 +103,23 @@ November 2026.
   purchase_fee: 0.014876        # 0.018 incl. VAT
   net_metering: false
 
-# Zonneplan: + 0.02 per kWh fed in, + 10% daytime, max 7,500 kWh
+# Zonneplan: from 2027 the 0.02 credit is part of the Zonnebonus:
+# (market + 0.0165) x 1.10 between sunrise and sunset, max 7,500 kWh,
+# only when market + 0.0165 > 0; outside that, the bare market price.
 - from: '2027-01-01'
   energy_tax: 0.08802
   purchase_fee: 0.016529        # 0.02 incl. VAT
-  feed_in_credit: 0.016529
+  feed_in_credit: 0.0
   net_metering: false
   feed_in_bonus:
     - name: zonnebonus
       percent: 10
-      of: market_plus_credit
+      fixed: 0.016529           # the 0.02 incl. VAT credit
       from: sunrise
       until: sunset
       max_kwh_per_year: 7500
+# (If Zonneplan pays the credit on every kWh instead, use
+#  feed_in_credit: 0.016529 and a bonus with of: market_plus_credit, no fixed.)
 
 # NextEnergy: + 50% of market price 06:00-22:00, max 6,000 kWh
 - from: '2027-01-01'

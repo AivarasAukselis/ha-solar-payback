@@ -309,3 +309,37 @@ def test_nextenergy_style_market_bonus_evening():
     e.step(datetime(2027, 1, 15, 19, 0, tzinfo=TZ), 1.0, Inputs(2000, 0, 2000, 0, 0.20))
     assert e.counters["savings_year"] == pytest.approx(2 * 0.20 * 1.5)
     assert e.last.export_price == pytest.approx(0.30)
+
+
+ZONNEPLAN_2027 = [
+    {"from": "2027-01-01", "energy_tax": 0.08802, "purchase_fee": 0.016529,
+     "net_metering": False,
+     "feed_in_bonus": [{"name": "zonnebonus", "percent": 10, "fixed": 0.016529,
+                        "from": "sunrise", "until": "sunset", "max_kwh_per_year": 7500}]},
+]
+
+
+def test_fixed_bonus_credit_only_inside_window():
+    """Zonneplan 2027: the 2 ct credit is part of the Zonnebonus (sun hours only)."""
+    e = bonus_engine(ZONNEPLAN_2027)
+    noon = datetime(2027, 6, 1, 13, 0, tzinfo=TZ)
+    e.step(noon, 1.0, Inputs(0, 0, 1000, 0, 0.10, SUNRISE, SUNSET))
+    assert e.counters["savings_year"] == pytest.approx((0.10 + 0.016529) * 1.10)
+    assert e.counters["feed_in_bonus_year"] == pytest.approx(0.016529 + 0.10 * 0.116529)
+    # evening (battery export): bare market price
+    before = e.counters["savings_year"]
+    e.step(datetime(2027, 6, 1, 23, 0, tzinfo=TZ), 1.0, Inputs(0, 0, 1000, 0, 0.10, SUNRISE, SUNSET))
+    assert e.counters["savings_year"] - before == pytest.approx(0.10)
+    # spot + fixed <= 0: no credit, no bonus
+    before = e.counters["savings_year"]
+    e.step(noon, 1.0, Inputs(0, 0, 1000, 0, -0.02, SUNRISE, SUNSET))
+    assert e.counters["savings_year"] - before == pytest.approx(-0.02)
+    # forecast slot prices follow the same rule
+    p_in, p_out = e.slot_prices(noon, 0.10, SUNRISE, SUNSET)
+    assert p_out == pytest.approx((0.10 + 0.016529) * 1.10)
+    assert p_in == pytest.approx((0.10 + 0.016529 + 0.08802) * 1.21)
+    # parsing: fixed-only rule allowed, negative fixed refused
+    r = parse_schedule([{"from": "2027-01-01", "feed_in_bonus": [{"fixed": 0.01}]}])[0]
+    assert r.feed_in_bonus[0].percent == 0 and r.feed_in_bonus[0].fixed == 0.01
+    with pytest.raises(RateScheduleError, match="'fixed'"):
+        parse_schedule([{"from": "2027-01-01", "feed_in_bonus": [{"percent": 10, "fixed": -0.01}]}])

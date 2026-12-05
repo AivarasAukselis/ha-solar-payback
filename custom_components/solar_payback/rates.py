@@ -25,7 +25,7 @@ BONUS_BASIS_MARKET = "market"
 BONUS_BASIS_MARKET_PLUS_CREDIT = "market_plus_credit"
 BONUS_BASES = (BONUS_BASIS_MARKET, BONUS_BASIS_MARKET_PLUS_CREDIT)
 SUN_EVENTS = ("sunrise", "sunset")
-BONUS_FIELDS = ("name", "percent", "of", "from", "until", "max_kwh_per_year", "only_positive")
+BONUS_FIELDS = ("name", "percent", "of", "fixed", "from", "until", "max_kwh_per_year", "only_positive")
 
 
 class RateScheduleError(ValueError):
@@ -34,7 +34,13 @@ class RateScheduleError(ValueError):
 
 @dataclass(frozen=True)
 class BonusRule:
-    """Extra feed-in compensation as a percentage of the market price."""
+    """Extra feed-in compensation while the rule is active.
+
+    Pays ``fixed`` EUR/kWh (excl. VAT) plus ``percent`` of the basis, where the
+    basis is the market price (``of: market``) or market + feed_in_credit
+    (``of: market_plus_credit``), plus ``fixed``. Zonneplan 2027:
+    ``fixed: 0.016529, percent: 10`` = (market + 0.0165) x 1.10 - market.
+    """
 
     percent: float
     of: str = BONUS_BASIS_MARKET
@@ -43,13 +49,15 @@ class BonusRule:
     max_kwh_per_year: float | None = None
     only_positive: bool = True
     name: str | None = None
+    fixed: float = 0.0
 
     @property
     def key(self) -> str:
         """Stable identity for the yearly kWh cap (survives inherited periods)."""
         if self.name:
             return self.name
-        return f"{self.percent}|{self.of}|{self.start}|{self.end}|{self.max_kwh_per_year}"
+        key = f"{self.percent}|{self.of}|{self.start}|{self.end}|{self.max_kwh_per_year}"
+        return f"{key}|{self.fixed}" if self.fixed else key
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -61,6 +69,8 @@ class BonusRule:
         }
         if self.name:
             out["name"] = self.name
+        if self.fixed:
+            out["fixed"] = self.fixed
         if self.max_kwh_per_year is not None:
             out["max_kwh_per_year"] = self.max_kwh_per_year
         return out
@@ -200,13 +210,19 @@ def _parse_bonus(raw: Any, idx: int) -> tuple[BonusRule, ...]:
                 f"{where}: unknown field(s) {', '.join(sorted(unknown))}. "
                 f"Allowed: {', '.join(BONUS_FIELDS)}"
             )
-        if "percent" not in item:
-            raise RateScheduleError(f"{where} is missing 'percent'")
         try:
-            percent = _to_number(item["percent"])
+            fixed = _to_number(item.get("fixed", 0))
+        except (TypeError, ValueError) as err:
+            raise RateScheduleError(f"{where}: 'fixed' must be a number (EUR/kWh excl. VAT)") from err
+        if not 0 <= fixed <= 1:
+            raise RateScheduleError(f"{where}: 'fixed' must be between 0 and 1 EUR/kWh")
+        if "percent" not in item and not fixed:
+            raise RateScheduleError(f"{where} needs 'percent' and/or 'fixed'")
+        try:
+            percent = _to_number(item.get("percent", 0))
         except (TypeError, ValueError) as err:
             raise RateScheduleError(f"{where}: 'percent' must be a number") from err
-        if not 0 < percent <= 200:
+        if not 0 <= percent <= 200 or (percent == 0 and not fixed):
             raise RateScheduleError(f"{where}: 'percent' must be between 0 and 200 (e.g. 10 for 10%)")
         basis = str(item.get("of", BONUS_BASIS_MARKET)).strip().lower()
         if basis not in BONUS_BASES:
@@ -226,7 +242,7 @@ def _parse_bonus(raw: Any, idx: int) -> tuple[BonusRule, ...]:
             raise RateScheduleError(f"{where}: 'only_positive' must be true or false")
         name = item.get("name")
         name = str(name).strip() if name not in (None, "") else None
-        rule = BonusRule(percent, basis, start, end, cap, only_positive, name)
+        rule = BonusRule(percent, basis, start, end, cap, only_positive, name, fixed)
         if rule.key in names:
             raise RateScheduleError(f"{where}: two bonus rules with the same name/settings")
         names.add(rule.key)
@@ -344,9 +360,10 @@ def in_window(rule: BonusRule, now: datetime, sunrise: datetime | None, sunset: 
 
 def bonus_base(spot_excl_vat: float, rates: Rates, rule: BonusRule) -> float:
     """The amount (EUR/kWh excl. VAT) the bonus percentage is taken of."""
+    base = spot_excl_vat + rule.fixed
     if rule.of == BONUS_BASIS_MARKET_PLUS_CREDIT:
-        return spot_excl_vat + rates.feed_in_credit
-    return spot_excl_vat
+        base += rates.feed_in_credit
+    return base
 
 
 def active_bonuses(
@@ -368,7 +385,7 @@ def active_bonuses(
             continue
         if rule.max_kwh_per_year is not None and used_kwh.get(rule.key, 0.0) >= rule.max_kwh_per_year:
             continue
-        out.append((rule, rule.percent / 100 * base))
+        out.append((rule, rule.fixed + rule.percent / 100 * base))
     return out
 
 
