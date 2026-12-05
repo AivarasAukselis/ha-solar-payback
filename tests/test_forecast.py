@@ -169,3 +169,85 @@ async def test_price_list_entity_source(hass: HomeAssistant, freezer) -> None:
     noon = next(s for s in exp.attributes["raw_today"] if s["start"].startswith("2027-03-10T12:00"))
     # list includes VAT (default option on): spot = 0.121*2.2/1.21 = 0.22; + credit 0.02
     assert noon["value"] == pytest.approx(0.24, abs=1e-5)
+
+
+# ------------------------------------------------- Nord Pool + price_interval
+from custom_components.solar_payback.prices import PriceSlot, apply_interval  # noqa: E402
+
+ANWB_TO_ZONNEPLAN = [
+    {"from": "2026-01-01", "energy_tax": 0.09161, "purchase_fee": 0.014876, "vat": 0.21,
+     "net_metering": True, "net_metering_includes_purchase_fee": True, "price_interval": "hour"},
+    {"from": "2027-01-01", "energy_tax": 0.08802, "purchase_fee": 0.016529, "net_metering": False,
+     "price_interval": "quarter_hour"},
+]
+
+
+def test_price_interval_parsing():
+    p = parse_schedule(ANWB_TO_ZONNEPLAN)
+    assert (p[0].price_interval, p[1].price_interval) == ("hour", "quarter_hour")
+    assert parse_schedule([{"from": "2027-01-01", "price_interval": 15}])[0].price_interval == "quarter_hour"
+    assert parse_schedule([{"from": "2027-01-01"}])[0].price_interval is None
+    from custom_components.solar_payback.rates import RateScheduleError
+    with pytest.raises(RateScheduleError, match="price_interval"):
+        parse_schedule([{"from": "2027-01-01", "price_interval": "day"}])
+
+
+def test_apply_interval_averages_only_hourly_days():
+    def quarters(start, prices):
+        return [PriceSlot(start + timedelta(minutes=15 * i), start + timedelta(minutes=15 * (i + 1)), p)
+                for i, p in enumerate(prices)]
+
+    # midday slots, so the local date is the same in any test time zone
+    dec31 = quarters(datetime(2026, 12, 31, 12, 0, tzinfo=UTC), [0.1, 0.2, 0.3, 0.4])
+    jan1 = quarters(datetime(2027, 1, 1, 12, 0, tzinfo=UTC), [0.5, 0.6, 0.7, 0.8])
+    sched = RateSchedule(parse_schedule(ANWB_TO_ZONNEPLAN))
+    out = apply_interval(dec31 + jan1, lambda d: sched.at(d).price_interval)
+    assert len(out) == 1 + 4
+    assert out[0].start == dec31[0].start and out[0].end == dec31[0].start + timedelta(hours=1)
+    assert out[0].spot_excl_vat == pytest.approx(0.25)
+    assert [s.spot_excl_vat for s in out[1:]] == pytest.approx([0.5, 0.6, 0.7, 0.8])
+    # incomplete hour stays as published; None keeps everything
+    assert apply_interval(dec31[:3], lambda d: "hour") == dec31[:3]
+    assert apply_interval(dec31, lambda d: None) == dec31
+
+
+def nordpool_service(hass, calls):
+    async def handler(call: ServiceCall):
+        calls.append(dict(call.data))
+        day = date.fromisoformat(str(call.data["date"]))
+        if day > dt_util.now().date() and dt_util.now().hour < 13:
+            raise ValueError("tomorrow not published yet")
+        t = dt_util.as_utc(datetime.combine(day, datetime.min.time(), dt_util.get_default_time_zone()))
+        out = []
+        for i in range(96):
+            s = t + timedelta(minutes=15 * i)
+            out.append({"start": s.isoformat(), "end": (s + timedelta(minutes=15)).isoformat(),
+                        "price": 100.0 + (i % 4) * 10})  # EUR/MWh: 100,110,120,130 per hour
+        return {"NL": out}
+
+    hass.services.async_register("nordpool", "get_prices_for_date", handler,
+                                 supports_response=SupportsResponse.ONLY)
+    MockConfigEntry(domain="nordpool", entry_id="np1", data={"areas": ["NL"], "currency": "EUR"}).add_to_hass(hass)
+
+
+async def test_nordpool_hourly_then_quarter_hour_from_new_year(hass: HomeAssistant, freezer) -> None:
+    await hass.config.async_update(time_zone="Europe/Amsterdam")
+    freezer.move_to("2026-12-31 15:00:00+01:00")
+    np_calls: list = []
+    ez_calls: list = []
+    nordpool_service(hass, np_calls)
+    energyzero_service(hass, ez_calls)  # installed too, but Nord Pool wins
+    set_sources(hass)
+    await setup_with(hass, ANWB_TO_ZONNEPLAN)
+    await tick(hass, freezer, 20)
+    assert np_calls and np_calls[0]["areas"] == "NL" and np_calls[0]["currency"] == "EUR"
+    assert not ez_calls
+    imp = hass.states.get("sensor.solar_battery_import_price_forecast")
+    assert imp.attributes["source"] == "nordpool"
+    assert imp.attributes["slots"] == 24 + 96  # 31 Dec hourly, 1 Jan per quarter
+    by_start = {s["start"]: s["value"] for s in imp.attributes["raw_today"]}
+    # 31 Dec 18:00 = average of 0.100..0.130 = 0.115
+    assert by_start["2026-12-31T18:00:00+01:00"] == pytest.approx((0.115 + 0.014876 + 0.09161) * 1.21, abs=1e-5)
+    assert "2026-12-31T18:15:00+01:00" not in by_start
+    # 1 Jan 18:15 = own quarter price 0.110
+    assert by_start["2027-01-01T18:15:00+01:00"] == pytest.approx((0.110 + 0.016529 + 0.08802) * 1.21, abs=1e-5)

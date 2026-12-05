@@ -4,8 +4,14 @@ Sources, in order:
 1. A sensor chosen in the options whose attributes hold a list of slots
    (``raw_today``/``raw_tomorrow``, ``prices``, ``forecast`` or ``data``),
    each with a start, optional end and a ``value``/``price``.
-2. Otherwise the EnergyZero integration (also used by ANWB Energie), via its
+2. Otherwise the Nord Pool integration (quarter-hour day-ahead prices), via
+   ``nordpool.get_prices_for_date`` (EUR/MWh, excluding VAT).
+3. Otherwise the EnergyZero integration (also used by ANWB Energie), via its
    ``energyzero.get_energy_prices`` action, requested excluding VAT.
+
+Afterwards :func:`apply_interval` merges quarter-hour slots into hourly
+averages on days whose rate period says the supplier bills per hour
+(``price_interval: hour``), so the switch follows the rate schedule.
 """
 
 from __future__ import annotations
@@ -23,6 +29,8 @@ from homeassistant.util import dt as dt_util
 _LOGGER = logging.getLogger(__name__)
 
 ENERGYZERO_DOMAIN = "energyzero"
+NORDPOOL_DOMAIN = "nordpool"
+NORDPOOL_PREFERRED_AREA = "NL"
 LIST_ATTRIBUTES = ("raw_today", "raw_tomorrow", "prices", "forecast", "data")
 START_KEYS = ("start", "timestamp", "from", "startsAt", "start_time")
 END_KEYS = ("end", "till", "to", "endsAt", "end_time")
@@ -166,6 +174,92 @@ async def fetch_energyzero_prices(
     except (HomeAssistantError, ValueError) as err:
         _LOGGER.debug("EnergyZero prices for tomorrow not yet available: %s", err)
     return parse_price_items(items, includes_vat=False, vat_for=vat_for) or None
+
+
+def nordpool_entry(hass: HomeAssistant) -> tuple[str, str | None] | None:
+    """(entry_id, area) of the first Nord Pool config entry, preferring area NL."""
+    entries = hass.config_entries.async_entries(NORDPOOL_DOMAIN)
+    if not entries:
+        return None
+    entry = entries[0]
+    areas = [str(a) for a in (entry.data.get("areas") or [])]
+    area = NORDPOOL_PREFERRED_AREA if NORDPOOL_PREFERRED_AREA in areas else (areas[0] if areas else None)
+    return entry.entry_id, area
+
+
+async def _nordpool_call(hass: HomeAssistant, entry_id: str, area: str | None, day: date) -> list[Any]:
+    data: dict[str, Any] = {"config_entry": entry_id, "date": day.isoformat(), "currency": "EUR"}
+    if area:
+        data["areas"] = area
+    response = await hass.services.async_call(
+        NORDPOOL_DOMAIN, "get_prices_for_date", data, blocking=True, return_response=True
+    )
+    if not isinstance(response, dict) or not response:
+        return []
+    items = response.get(area) if area else None
+    if items is None:
+        items = next(iter(response.values()))
+    return items if isinstance(items, list) else []
+
+
+async def fetch_nordpool_prices(
+    hass: HomeAssistant, vat_for: Callable[[date], float]
+) -> list[PriceSlot] | None:
+    """Today's and (when published) tomorrow's quarter-hour spot prices excl. VAT."""
+    found = nordpool_entry(hass)
+    if found is None or not hass.services.has_service(NORDPOOL_DOMAIN, "get_prices_for_date"):
+        return None
+    entry_id, area = found
+    today = dt_util.now().date()
+    try:
+        items = await _nordpool_call(hass, entry_id, area, today)
+    except (HomeAssistantError, ValueError) as err:
+        _LOGGER.debug("Nord Pool prices for today unavailable: %s", err)
+        return None
+    try:  # tomorrow is published around 13:00-14:00; failing before that is normal
+        items += await _nordpool_call(hass, entry_id, area, today + timedelta(days=1))
+    except (HomeAssistantError, ValueError) as err:
+        _LOGGER.debug("Nord Pool prices for tomorrow not yet available: %s", err)
+    return parse_price_items(items, includes_vat=False, vat_for=vat_for, per_mwh=True) or None
+
+
+def apply_interval(
+    slots: list[PriceSlot], interval_for: Callable[[date], str | None]
+) -> list[PriceSlot]:
+    """Average shorter slots per clock hour on days billed per hour.
+
+    ``interval_for(local_date)`` returns ``"hour"``, ``"quarter_hour"`` or None
+    (keep the slots as published). An hour is only merged when its slots cover
+    the whole hour; slots are never split.
+    """
+    out: list[PriceSlot] = []
+    group: list[PriceSlot] = []
+
+    def flush() -> None:
+        if not group:
+            return
+        hour = group[0].start.replace(minute=0, second=0, microsecond=0)
+        covered = sum((s.end - s.start).total_seconds() for s in group)
+        if len(group) > 1 and covered == 3600 and group[-1].end == hour + timedelta(hours=1):
+            avg = sum(s.spot_excl_vat * (s.end - s.start).total_seconds() for s in group) / covered
+            out.append(PriceSlot(hour, hour + timedelta(hours=1), avg))
+        else:
+            out.extend(group)
+        group.clear()
+
+    for slot in slots:
+        hourly = interval_for(dt_util.as_local(slot.start).date()) == "hour"
+        if not hourly or slot.end - slot.start >= timedelta(hours=1):
+            flush()
+            out.append(slot)
+            continue
+        if group and slot.start.replace(minute=0, second=0, microsecond=0) != group[0].start.replace(
+            minute=0, second=0, microsecond=0
+        ):
+            flush()
+        group.append(slot)
+    flush()
+    return out
 
 
 def slot_at(slots: list[PriceSlot], when: datetime) -> PriceSlot | None:

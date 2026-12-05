@@ -20,6 +20,8 @@ from typing import Any
 FLOAT_FIELDS = ("energy_tax", "purchase_fee", "feed_in_fee", "feed_in_credit", "vat")
 BOOL_FIELDS = ("net_metering", "net_metering_includes_purchase_fee")
 LIST_FIELDS = ("feed_in_bonus",)
+STR_FIELDS = ("price_interval",)
+PRICE_INTERVALS = {"hour": "hour", "60": "hour", "quarter_hour": "quarter_hour", "15": "quarter_hour"}
 
 BONUS_BASIS_MARKET = "market"
 BONUS_BASIS_MARKET_PLUS_CREDIT = "market_plus_credit"
@@ -89,6 +91,9 @@ class Rates:
     net_metering: bool = False
     net_metering_includes_purchase_fee: bool = False
     feed_in_bonus: tuple[BonusRule, ...] = ()
+    # How the supplier bills: "hour" (average of the quarters), "quarter_hour",
+    # or None to use the prices exactly as the source publishes them.
+    price_interval: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly dict."""
@@ -258,7 +263,7 @@ def parse_schedule(raw: Any) -> list[Rates]:
         raise RateScheduleError("The schedule must be a list with at least one period")
 
     parsed: list[tuple[date, dict[str, Any]]] = []
-    allowed = {"from", *FLOAT_FIELDS, *BOOL_FIELDS, *LIST_FIELDS}
+    allowed = {"from", *FLOAT_FIELDS, *BOOL_FIELDS, *LIST_FIELDS, *STR_FIELDS}
     for idx, item in enumerate(raw, start=1):
         if not isinstance(item, dict):
             raise RateScheduleError(f"Period {idx} must be a mapping of field: value")
@@ -282,6 +287,13 @@ def parse_schedule(raw: Any) -> list[Rates]:
                 values[key] = item[key]
         if "feed_in_bonus" in item:
             values["feed_in_bonus"] = _parse_bonus(item["feed_in_bonus"], idx)
+        if "price_interval" in item:
+            interval = PRICE_INTERVALS.get(str(item["price_interval"]).strip().lower())
+            if interval is None:
+                raise RateScheduleError(
+                    f"Period {idx}: 'price_interval' must be 'hour' or 'quarter_hour'"
+                )
+            values["price_interval"] = interval
         parsed.append((start, values))
 
     parsed.sort(key=lambda p: p[0])

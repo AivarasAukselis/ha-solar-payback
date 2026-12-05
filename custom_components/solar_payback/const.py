@@ -21,6 +21,7 @@ CONF_PRICE_LIST_ENTITY = "price_list_entity"
 
 PRICE_SOURCE_ENERGYZERO = "energyzero"
 PRICE_SOURCE_ENTITY = "entity"
+PRICE_SOURCE_NORDPOOL = "nordpool"
 PRICE_SOURCE_NONE = "none"
 
 # A single counter jump above this is treated as a meter reset/glitch.

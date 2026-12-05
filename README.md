@@ -74,6 +74,12 @@ divide by 1.21).
 | `net_metering` | `true` while saldering applies (until 31 Dec 2026) |
 | `net_metering_includes_purchase_fee` | Supplier also nets the purchase fee on netted kWh |
 | `feed_in_bonus` | List of bonus rules (below); `[]` removes inherited bonuses |
+| `price_interval` | How the supplier bills: `hour` (average of the four quarter-hour prices) or `quarter_hour`. Leave out to use prices as the source publishes them |
+
+`price_interval` makes a supplier switch automatic: e.g. `hour` in the ANWB
+period and `quarter_hour` in a Zonneplan period starting 2027-01-01. With
+quarter-hour prices from Nord Pool, the forecast sensors then show hourly
+slots up to 31 December and quarter-hour slots from 1 January.
 
 ### Feed-in bonus rules
 
@@ -185,11 +191,18 @@ integration uses for the payback figures:
 - Bonuses with a yearly cap drop out of the forecast once the cap is used.
 - The lists are not stored in the recorder database.
 
-**Price source:** with the EnergyZero integration (also what Home Assistant
-uses for ANWB Energie) installed, prices are fetched automatically every
-quarter hour (excl. VAT). Otherwise pick a **Price list sensor** under
-Configure: any sensor with `raw_today`/`raw_tomorrow`, `prices` or `forecast`
-attributes (start + value/price per slot); "includes VAT" then applies to it.
+**Price source,** refreshed every quarter hour, first match wins:
+
+1. A **Price list sensor** chosen under Configure: any sensor with
+   `raw_today`/`raw_tomorrow`, `prices` or `forecast` attributes
+   (start + value/price per slot); "includes VAT" then applies to it.
+2. The **Nord Pool** integration (built into Home Assistant, area NL, EUR):
+   quarter-hour day-ahead prices. Recommended for suppliers that bill per
+   quarter hour (e.g. Zonneplan).
+3. The **EnergyZero** integration (also what Home Assistant uses for ANWB
+   Energie): hourly prices.
+
+Use `price_interval` in the rate schedule to match how your supplier bills.
 
 The same list also gives the integration its own current price, so prices
 switch exactly at the start of each slot instead of when a sensor polls.

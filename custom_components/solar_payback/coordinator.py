@@ -54,13 +54,21 @@ from .const import (
     PRICE_SOURCE_ENERGYZERO,
     PRICE_SOURCE_ENTITY,
     PRICE_SOURCE_NONE,
+    PRICE_SOURCE_NORDPOOL,
     PRICE_MAX_AGE,
     SAVE_DELAY_SECONDS,
     STORAGE_VERSION,
     TICK_INTERVAL,
 )
 from .engine import Engine, Inputs
-from .prices import PriceSlot, fetch_energyzero_prices, read_entity_prices, slot_at
+from .prices import (
+    PriceSlot,
+    apply_interval,
+    fetch_energyzero_prices,
+    fetch_nordpool_prices,
+    read_entity_prices,
+    slot_at,
+)
 from .rates import DEFAULT_SCHEDULE, RateSchedule, parse_schedule
 
 _LOGGER = logging.getLogger(__name__)
@@ -213,9 +221,13 @@ class SolarPaybackCoordinator(DataUpdateCoordinator[None]):
             )
             source = PRICE_SOURCE_ENTITY
         else:
-            slots = await fetch_energyzero_prices(self.hass, self._vat_for)
-            source = PRICE_SOURCE_ENERGYZERO
+            slots = await fetch_nordpool_prices(self.hass, self._vat_for)
+            source = PRICE_SOURCE_NORDPOOL
+            if not slots:
+                slots = await fetch_energyzero_prices(self.hass, self._vat_for)
+                source = PRICE_SOURCE_ENERGYZERO
         if slots:
+            slots = apply_interval(slots, lambda day: self.engine.schedule.at(day).price_interval)
             self.price_slots = slots
             self.price_source = source
         else:
