@@ -1324,7 +1324,8 @@ const CHART_LABELS = {
 };
 
 const CHART_DEFAULTS = {
-  span: "auto", resolution: "hour", sell_style: "step", show_forecast: true, show_actual: true, show_extremes: true,
+  span: "auto", resolution: "hour", sell_style: "step", sell_color: "#b388ff", solar_color: "#ffd400",
+  show_forecast: true, show_actual: true, show_extremes: true,
   dim_past: true, show_predicted: true, show_header: true, show_legend: true, price_top: 40, blend: true,
 };
 
