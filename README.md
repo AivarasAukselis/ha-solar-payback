@@ -9,6 +9,8 @@ Tracks, on one **Solar & Battery** device:
   output used by the house vs. sent to the grid, and the VAT to report
   (battery cost excl. VAT / 5 x private % x VAT), only within the 5-year
   adjustment period. Last year's figures are kept as attributes after New Year.
+- **Price chart card**: buy and sell price per hour with the solar forecast and
+  production for today and tomorrow, predicted prices marked (see below).
 - **Dated rate schedule**: energy tax, supplier purchase fee, feed-in fee, VAT
   and net metering (saldering) per period. Add announced changes in advance;
   they apply automatically on their date. Net metering is on until
@@ -275,6 +277,63 @@ After an update, reload the browser page once if the card looks unchanged.
 
 An entities-card alternative is in `dashboard_card.yaml`.
 
+## Price chart card
+
+The integration also ships a price chart, loaded the same way: **Add card** >
+search for **Solar & Battery price chart**. It is the Home Assistant version
+of the [Energy Price Chart](https://github.com/AivarasAukselis/ks-energy-chart)
+card for Kiosk Satellite.
+
+![Price chart, tomorrow predicted](docs/price-chart.png)
+
+| What | How it shows |
+|---|---|
+| Buy price | Bars per hour, colored by price. Past hours are dimmed, the current hour is solid |
+| Sell price | Step line (or a marker in each bar). Red shading below zero marks hours where feeding in costs money |
+| Predicted prices | Hatched bars with a solid edge at their value and a dotted sell line, on a tinted stretch labelled **Predicted** (see [Predicted prices](#predicted-prices-plan-for-tomorrow-before-1300)) |
+| Cheapest and dearest hour ahead | Value labels above those bars; outlined with ≈ when predicted |
+| Solar forecast | Dashed line on the kW axis (right), from Solcast |
+| Solar production | Solid line with a dot for the live value, from the PV power sensor's 5-minute statistics |
+| Any hour | Hover, or tap and drag, to see buy, sell, forecast and production for that hour |
+
+It finds its entities by itself: this integration's two price forecast
+sensors, the Solcast `forecast_today`/`forecast_tomorrow` sensors and a
+`…pv_power` power sensor. Check them once in the card editor.
+
+```yaml
+type: custom:solar-payback-price-chart
+title: Energy prices                 # optional; default follows the time span
+entity: sensor.solar_battery_import_price_forecast
+sell_entity: sensor.solar_battery_export_price_forecast
+forecast_today: sensor.solcast_pv_forecast_forecast_today
+forecast_tomorrow: sensor.solcast_pv_forecast_forecast_tomorrow
+pv_power: sensor.inverter_total_pv_power   # W or kW
+span: auto            # auto (today, and tomorrow once known) | today_tomorrow | today | rolling (next 24 h)
+resolution: hour      # hour (hourly average) | native (each published slot)
+sell_style: step      # step | marker | off
+sell_color: "#b388ff"
+solar_color: "#ffd400"
+show_forecast: true
+show_actual: true
+show_extremes: true
+dim_past: true
+show_predicted: true  # off: published prices only
+show_header: true     # Buy now / Sell now / Solar now
+show_legend: true
+price_top: 40         # the price axis reaches at least this many cents
+blend: true           # fade bar colors between thresholds
+thresholds:           # optional, lowest first, EUR/kWh
+  - { value: -999, color: "#1b9fd5" }
+  - { value: 0, color: "#1aa000" }
+  - { value: 0.15, color: "#8ada61" }
+  - { value: 0.2, color: "#f5ff57" }
+  - { value: 0.4, color: "#ff7400" }
+  - { value: 0.6, color: "#f24949" }
+```
+
+With **span: auto**, predicted prices count as known, so tomorrow shows in the
+morning. In a sections dashboard the card takes the full width and 6 rows.
+
 ## Releases
 
 Bump `version` in `custom_components/solar_payback/manifest.json` and push to
@@ -287,6 +346,9 @@ new, creates tag `vX.Y.Z` and a release. The Marketplace then offers the update.
 pip install -r requirements_test.txt
 pytest
 ```
+
+The price chart card's data and model code is tested on Node.js
+(`tests/price_chart.test.js`, run by pytest; skipped without Node).
 
 Not tax advice: the private-use method follows the Belastingdienst example
 but is not an officially approved calculation.
