@@ -231,7 +231,7 @@ The integration ships its own card and loads it automatically: no separate
 install or resource to add. Edit a dashboard > **Add card** > search for
 **Solar & Battery Payback**. It finds its entities by itself.
 
-It shows savings this year (with today, this month and total), payback
+It shows total savings since the start (with this year, today and this month), payback
 progress with the estimated date, the battery house/grid split with the VAT
 to report, and the current buy and feed-in prices. Tap any value for its
 history.
