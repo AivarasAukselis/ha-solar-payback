@@ -262,7 +262,9 @@ class PriceForecastSensor(SolarPaybackEntity, SensorEntity):
     """All-in price per slot for today and tomorrow, in Predbat's raw_today format.
 
     State: the price of the current slot. Attribute ``raw_today`` holds every
-    known slot (today and, once published, tomorrow) as start/end/value.
+    known slot (today and, once published, tomorrow) as start/end/value, then
+    the predicted slots after them (``predicted: true``) when a prediction
+    sensor is configured.
     """
 
     _attr_native_unit_of_measurement = EUR_PER_KWH
@@ -270,7 +272,7 @@ class PriceForecastSensor(SolarPaybackEntity, SensorEntity):
     _attr_suggested_display_precision = 4
     _attr_icon = "mdi:chart-timeline-variant"
     # The lists are large and change often: keep them out of the database.
-    _unrecorded_attributes = frozenset({"raw_today", "slots"})
+    _unrecorded_attributes = frozenset({"raw_today", "slots", "predicted_slots", "predicted_from"})
 
     def __init__(self, coordinator: SolarPaybackCoordinator, kind: str) -> None:
         super().__init__(coordinator, f"{kind}_price_forecast")
@@ -290,9 +292,12 @@ class PriceForecastSensor(SolarPaybackEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         slots = self._slots()
+        predicted_from = self.coordinator.predicted_from
         return {
             "raw_today": slots,
             "slots": len(slots),
             "source": self.coordinator.price_source,
             "last_slot_end": slots[-1]["end"] if slots else None,
+            "predicted_slots": len(self.coordinator.predicted_slots),
+            "predicted_from": dt_util.as_local(predicted_from).isoformat() if predicted_from else None,
         }

@@ -12,6 +12,10 @@ Sources, in order:
 Afterwards :func:`apply_interval` merges quarter-hour slots into hourly
 averages on days whose rate period says the supplier bills per hour
 (``price_interval: hour``), so the switch follows the rate schedule.
+
+Optionally a prediction sensor (e.g. the EPEX Predictor integration) fills
+the time after the last published slot, see :func:`predictions_after`. Those
+slots only go to the Predbat forecast sensors, never into the payback money.
 """
 
 from __future__ import annotations
@@ -259,6 +263,47 @@ def apply_interval(
             flush()
         group.append(slot)
     flush()
+    return out
+
+
+def predictions_after(
+    known: list[PriceSlot], predicted: list[PriceSlot], now: datetime
+) -> list[PriceSlot]:
+    """Predicted slots that start where the published prices end.
+
+    Only slots starting at or after the end of the last known slot (or at the
+    current slot when nothing is known) are kept, so a published price always
+    wins and the two lists never overlap. Slots that are already over are dropped.
+    """
+    now = dt_util.as_utc(now)
+    if known:
+        cutoff = max(s.end for s in known)
+    else:
+        cutoff = now.replace(minute=now.minute // 15 * 15, second=0, microsecond=0)
+    return [s for s in predicted if s.start >= cutoff and s.end > now]
+
+
+def dampen(slots: list[PriceSlot], fraction: float) -> list[PriceSlot]:
+    """Pull predicted prices towards their daily average by ``fraction`` (0..1).
+
+    A prediction gets the daily shape right more often than the exact height
+    of a peak or dip; damping makes Predbat less eager to cycle the battery for
+    a predicted price spread that may not happen. 0 leaves the slots unchanged.
+    """
+    fraction = min(max(fraction, 0.0), 1.0)
+    if not slots or fraction == 0:
+        return list(slots)
+    by_day: dict[date, list[PriceSlot]] = {}
+    for slot in slots:
+        by_day.setdefault(dt_util.as_local(slot.start).date(), []).append(slot)
+    out: list[PriceSlot] = []
+    for day_slots in by_day.values():
+        seconds = sum((s.end - s.start).total_seconds() for s in day_slots)
+        mean = sum(s.spot_excl_vat * (s.end - s.start).total_seconds() for s in day_slots) / seconds
+        out.extend(
+            PriceSlot(s.start, s.end, s.spot_excl_vat + (mean - s.spot_excl_vat) * fraction)
+            for s in day_slots
+        )
     return out
 
 

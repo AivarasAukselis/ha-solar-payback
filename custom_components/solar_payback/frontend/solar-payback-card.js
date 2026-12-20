@@ -251,10 +251,10 @@ class SolarPaybackCard extends HTMLElement {
         </div>
 
         <div class="hero">
-          <div class="big"${link("savings_this_year")}>
-            <span class="label">Saved in ${year}</span>
-            <span class="amount${neg(saved)}">${this._eur(saved)}</span>
-            <span class="sub"${link("savings_total")}>${this._eur(total)} since start</span>
+          <div class="big"${link("savings_total")}>
+            <span class="label">Saved since start</span>
+            <span class="amount${neg(total)}">${this._eur(total)}</span>
+            <span class="sub${neg(saved)}"${link("savings_this_year")}>${this._eur(saved)} in ${year}</span>
           </div>
           <div class="side">
             <div${link("savings_today")}><span class="label">Today</span><span class="value${neg(this._num("savings_today"))}">${this._eur(this._num("savings_today"))}</span></div>

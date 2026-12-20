@@ -213,6 +213,34 @@ two forecast sensors (keep the same setting names you use now), e.g.
 and `sensor.predbat_export_price_nl` -> `sensor.solar_battery_export_price_forecast`.
 The old EnergyZero template can then be removed.
 
+### Predicted prices (plan for tomorrow before 13:00)
+
+Without tomorrow's prices, Predbat copies today's prices into tomorrow. On a
+cheap day it then sees no reason to fill the battery for an expensive
+tomorrow, and by the time the real prices come out the cheap hours are gone.
+
+Pick a **Price prediction sensor** under Configure to fill the forecast
+sensors beyond the published prices:
+
+1. Install the [EPEX Predictor](https://github.com/b3nn0/EpexPredictor)
+   integration (public server or its local App), region **NL**,
+   **surcharge 0** and **tax 0**: this integration adds your own fees, tax
+   and VAT.
+2. Choose its **Price prediction** sensor as the Price prediction sensor.
+   Any sensor with a price list in the formats above works too, as bare spot
+   prices excluding VAT.
+
+- Predicted slots follow the last published slot (normally from midnight
+  until the prediction ends, several days ahead), get your rate schedule
+  like real prices and carry `predicted: true`. Attributes `predicted_from`
+  and `predicted_slots` show where they start and how many there are.
+- Published prices always replace predicted ones as soon as they appear.
+- Predictions are only used for the forecast sensors, never for the savings.
+- **Prediction damping** (0-100 %) pulls predicted prices towards their
+  daily average, so Predbat cycles the battery less eagerly for a predicted
+  peak or dip that may not happen. Start at 0 % and raise it if Predbat
+  charges for peaks that don't come.
+
 ## Service `solar_payback.set_counter`
 
 Set any counter, e.g. add savings or grid import/export from earlier in the
@@ -231,7 +259,7 @@ The integration ships its own card and loads it automatically: no separate
 install or resource to add. Edit a dashboard > **Add card** > search for
 **Solar & Battery Payback**. It finds its entities by itself.
 
-It shows savings this year (with today, this month and total), payback
+It shows total savings since the start (with this year, today and this month), payback
 progress with the estimated date, the battery house/grid split with the VAT
 to report, and the current buy and feed-in prices. Tap any value for its
 history.

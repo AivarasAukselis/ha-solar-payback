@@ -18,6 +18,8 @@ CONF_RATE_SCHEDULE = "rate_schedule"
 CONF_GRID_IMPORT_ENERGY = "grid_import_energy"
 CONF_GRID_EXPORT_ENERGY = "grid_export_energy"
 CONF_PRICE_LIST_ENTITY = "price_list_entity"
+CONF_PREDICTION_ENTITY = "price_prediction_entity"
+CONF_PREDICTION_DAMPING = "price_prediction_damping"
 
 PRICE_SOURCE_ENERGYZERO = "energyzero"
 PRICE_SOURCE_ENTITY = "entity"
