@@ -179,8 +179,11 @@ test("entity discovery", () => {
       "sensor.other": { platform: "nordpool", translation_key: "import_price_forecast" },
     },
     states: {
-      "sensor.solcast_pv_forecast_forecast_today": { attributes: {} },
-      "sensor.solcast_pv_forecast_forecast_tomorrow": { attributes: {} },
+      // Solcast's peak sensors end the same way and come first, but have no forecast list.
+      "sensor.solcast_pv_forecast_peak_forecast_today": { attributes: {} },
+      "sensor.solcast_pv_forecast_peak_forecast_tomorrow": { attributes: {} },
+      "sensor.solcast_pv_forecast_forecast_today": { attributes: { detailedForecast: [] } },
+      "sensor.solcast_pv_forecast_forecast_tomorrow": { attributes: { detailedHourly: [] } },
       "sensor.inverter_pv_power": { attributes: { device_class: "power" } },
       "sensor.inverter_total_pv_power": { attributes: { device_class: "power" } },
       "sensor.inverter_pv_power_text": { attributes: {} },
@@ -193,6 +196,41 @@ test("entity discovery", () => {
     forecast_tomorrow: "sensor.solcast_pv_forecast_forecast_tomorrow",
     pv_power: "sensor.inverter_total_pv_power",
   });
+  // With the entity registry, by Solcast's own keys, whatever the entity IDs are.
+  hass.entities["sensor.roof_today"] = { platform: "solcast_solar", translation_key: "total_kwh_forecast_today" };
+  hass.entities["sensor.roof_peak_today"] = { platform: "solcast_solar", translation_key: "peak_w_today" };
+  hass.entities["sensor.roof_tomorrow"] = { platform: "solcast_solar", translation_key: "total_kwh_forecast_tomorrow" };
+  const found = Card.discover(hass);
+  assert.equal(found.forecast_today, "sensor.roof_today");
+  assert.equal(found.forecast_tomorrow, "sensor.roof_tomorrow");
+  // No Solcast at all: nothing guessed.
+  assert.equal(Card.discover({ entities: {}, states: { "sensor.solcast_peak_forecast_today": { attributes: {} } } }).forecast_today, undefined);
+});
+
+test("Solcast hourly list when the half-hourly one is off, never both", () => {
+  const half = [{ period_start: "2026-12-21T10:00:00+01:00", pv_estimate: 1 }, { period_start: "2026-12-21T10:30:00+01:00", pv_estimate: 2 }];
+  const hourly = [{ period_start: "2026-12-21T10:00:00+01:00", pv_estimate: 1.5 }, { period_start: "2026-12-21T11:00:00+01:00", pv_estimate: 3 }];
+  const only = readSeries({ states: { "sensor.fc": { attributes: { detailedHourly: hourly } } } }, ["sensor.fc"], 30 * 60000);
+  assert.equal(only.length, 2);
+  assert.equal(only[1].start - only[0].start, HOUR);
+  const both = readSeries({ states: { "sensor.fc": { attributes: { detailedForecast: half, detailedHourly: hourly } } } }, ["sensor.fc"], 30 * 60000);
+  assert.deepEqual(both.map((s) => s.value), [1, 2], "half-hourly wins");
+});
+
+test("a saved forecast sensor without a list gives way to the detected one", () => {
+  const card = new Card();
+  card._config = { forecast_today: "sensor.solcast_pv_forecast_peak_forecast_today", forecast_tomorrow: "sensor.mine" };
+  card._hass = {
+    entities: { "sensor.solcast_pv_forecast_forecast_today": { platform: "solcast_solar", translation_key: "total_kwh_forecast_today" } },
+    states: {
+      "sensor.solcast_pv_forecast_peak_forecast_today": { attributes: {} },
+      "sensor.solcast_pv_forecast_forecast_today": { attributes: { detailedForecast: [] } },
+      "sensor.mine": { attributes: { forecast: [] } },
+    },
+  };
+  const ids = card._ids();
+  assert.equal(ids.forecast_today, "sensor.solcast_pv_forecast_forecast_today", "peak sensor replaced");
+  assert.equal(ids.forecast_tomorrow, "sensor.mine", "a sensor with a list is kept");
 });
 
 console.log(`price chart: ${checks} tests passed`);

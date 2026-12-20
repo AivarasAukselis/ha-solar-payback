@@ -9,7 +9,7 @@
  * Port of the Energy Price Chart card for Kiosk Satellite (github.com/AivarasAukselis/ks-energy-chart).
  */
 
-const CHART_VERSION = "1.8.0";
+const CHART_VERSION = "1.8.1";
 const CHART_PLATFORM = "solar_payback";
 const HOUR = 3600000;
 const MINUTE = 60000;
@@ -22,6 +22,8 @@ const DEFAULT_THRESHOLDS = [
 const NEGATIVE_EXPORT = "#f24949";
 
 const LIST_KEYS = ["raw_today", "raw_tomorrow", "detailedForecast", "prices", "forecast"];
+// Solcast publishes half-hourly (detailedForecast) and/or hourly (detailedHourly) lists, each one optional.
+const HOURLY_FALLBACK = "detailedHourly";
 const START_KEYS = ["start", "period_start", "startsAt", "from", "time", "timestamp"];
 const END_KEYS = ["end", "period_end", "endsAt", "till", "to"];
 const VALUE_KEYS = ["value", "price", "total", "pv_estimate"];
@@ -199,7 +201,9 @@ function readSeries(hass, ids, fallbackLength) {
   for (const id of ids) {
     const st = id && hass.states[id];
     if (!st) continue;
-    for (const key of LIST_KEYS) {
+    // The hourly Solcast list only when the half-hourly one is off, so the two never mix.
+    const keys = Array.isArray(st.attributes.detailedForecast) ? LIST_KEYS : LIST_KEYS.concat([HOURLY_FALLBACK]);
+    for (const key of keys) {
       const items = st.attributes[key];
       if (!Array.isArray(items)) continue;
       for (const e of items) {
@@ -785,11 +789,16 @@ function paintChart(ctx, w, h, o, data, m, selectX, fmt) {
     const msg = !data || !data.loaded ? "Loading prices…" : data.problem || "No prices for this period";
     ctx.fillText(ellipsize(msg, right - left - 16), (left + right) / 2, (top + bottom) / 2);
   } else if (data && data.problem) {
-    ctx.font = font(10);
-    ctx.fillStyle = C.css(o.muted);
+    ctx.font = font(11);
+    const msg = ellipsize(data.problem, right - left - 16);
+    const tw = ctx.measureText(msg).width;
+    ctx.fillStyle = C.css(C.withAlpha(o.card, 0.85));
+    roundRect(left + 2, bottom - 22, left + tw + 14, bottom - 4, 5);
+    ctx.fill();
+    ctx.fillStyle = C.css(o.text);
     ctx.textAlign = "left";
-    ctx.textBaseline = "alphabetic";
-    ctx.fillText(ellipsize(data.problem, right - left - 8), left + 4, bottom - 4);
+    ctx.textBaseline = "middle";
+    ctx.fillText(msg, left + 8, bottom - 13);
   }
 
   // The values of the hour under the pointer.
@@ -868,12 +877,24 @@ class SolarPaybackPriceChart extends HTMLElement {
       if (e.translation_key === "import_price_forecast") out.entity = id;
       if (e.translation_key === "export_price_forecast") out.sell_entity = id;
     }
+    // Solcast's Forecast Today and Tomorrow, by their keys: "Peak Forecast Today" (…_peak_forecast_today) has the
+    // same ending but no forecast list.
+    for (const [id, e] of Object.entries(hass.entities || {})) {
+      if (e.platform !== "solcast_solar") continue;
+      if (e.translation_key === "total_kwh_forecast_today") out.forecast_today = id;
+      if (e.translation_key === "total_kwh_forecast_tomorrow") out.forecast_tomorrow = id;
+    }
     const ids = Object.keys(hass.states).filter((id) => id.startsWith("sensor."));
-    const solcast = (suffix) => ids.find((id) => id.includes("solcast") && id.endsWith(suffix));
-    const today = solcast("forecast_today");
-    const tomorrow = solcast("forecast_tomorrow");
-    if (today) out.forecast_today = today;
-    if (tomorrow) out.forecast_tomorrow = tomorrow;
+    const hasList = (id) => {
+      const a = hass.states[id].attributes;
+      return Array.isArray(a.detailedForecast) || Array.isArray(a[HOURLY_FALLBACK]);
+    };
+    const solcast = (suffix) =>
+      ids.find((id) => id.includes("solcast") && id.endsWith(suffix) && !id.includes("peak") && hasList(id));
+    if (!out.forecast_today) out.forecast_today = solcast("forecast_today");
+    if (!out.forecast_tomorrow) out.forecast_tomorrow = solcast("forecast_tomorrow");
+    if (!out.forecast_today) delete out.forecast_today;
+    if (!out.forecast_tomorrow) delete out.forecast_tomorrow;
     const pv = ids.filter((id) => /pv_power$/.test(id) && hass.states[id].attributes.device_class === "power");
     if (pv.length) out.pv_power = pv.find((id) => id.includes("total")) || pv[0];
     return out;
@@ -947,11 +968,20 @@ class SolarPaybackPriceChart extends HTMLElement {
     const found = this._discovered;
     const c = this._config || {};
     const pick = (k) => (c[k] === undefined ? found[k] : c[k]) || null;
+    // A solar forecast sensor without a forecast list (such as Solcast's Peak Forecast Today, which cards set up
+    // with version 1.8.0 could pick) gives way to the detected Forecast Today/Tomorrow sensor.
+    const forecast = (k) => {
+      const id = pick(k);
+      const st = id && this._hass.states[id];
+      const hasList = st && (Array.isArray(st.attributes.detailedForecast) || Array.isArray(st.attributes[HOURLY_FALLBACK])
+        || LIST_KEYS.some((key) => Array.isArray(st.attributes[key])));
+      return st && !hasList && found[k] && found[k] !== id ? found[k] : id;
+    };
     return {
       entity: pick("entity"),
       sell_entity: pick("sell_entity"),
-      forecast_today: pick("forecast_today"),
-      forecast_tomorrow: pick("forecast_tomorrow"),
+      forecast_today: forecast("forecast_today"),
+      forecast_tomorrow: forecast("forecast_tomorrow"),
       pv_power: pick("pv_power"),
     };
   }
@@ -1030,6 +1060,17 @@ class SolarPaybackPriceChart extends HTMLElement {
     if (!ids.entity) problem = "Pick a buy price forecast sensor in the card settings";
     else if (!hass.states[ids.entity]) problem = `${ids.entity} not found`;
     else if (!buy.length && !sell.length) problem = `No price slots in ${ids.entity}`;
+    else if (this._config.show_forecast !== false) {
+      // A solar forecast sensor without a forecast list, such as Solcast's Peak Forecast Today.
+      for (const id of [ids.forecast_today, ids.forecast_tomorrow]) {
+        if (!id) continue;
+        if (!hass.states[id]) { problem = `${id} not found`; break; }
+        if (!readSeries(hass, [id], 30 * MINUTE).length) {
+          problem = `No solar forecast in ${id}: pick Solcast's Forecast Today/Tomorrow sensor`;
+          break;
+        }
+      }
+    }
     return {
       buy, sell, forecast, actual: this._actual || [], liveKw, liveAt: Date.now(),
       problem: problem || this._actualProblem || null, loaded: true,
@@ -1191,7 +1232,7 @@ class SolarPaybackPriceChart extends HTMLElement {
         legend += item(`<svg viewBox="0 0 16 12" width="16" height="12"><rect x="2" y="0" width="12" height="12" rx="1.5" fill="${midColor}" fill-opacity="0.5"/><rect x="2" y="4.8" width="12" height="2.4" fill="${C.css(o.sellColor)}"/></svg>`, "Sell price");
       }
       const fc = C.css(C.withAlpha(theme.text, 0.75));
-      if (o.showForecast) legend += item(`<svg viewBox="0 0 16 12" width="16" height="12"><line x1="0" y1="6" x2="5" y2="6" stroke="${fc}" stroke-width="1.6"/><line x1="8" y1="6" x2="13" y2="6" stroke="${fc}" stroke-width="1.6"/></svg>`, "Forecast");
+      if (o.showForecast && data.forecast.length) legend += item(`<svg viewBox="0 0 16 12" width="16" height="12"><line x1="0" y1="6" x2="5" y2="6" stroke="${fc}" stroke-width="1.6"/><line x1="8" y1="6" x2="13" y2="6" stroke="${fc}" stroke-width="1.6"/></svg>`, "Forecast");
       if (o.showActual) legend += item(`<svg viewBox="0 0 16 12" width="16" height="12"><line x1="1.3" y1="6" x2="14.7" y2="6" stroke="${C.css(o.solarColor)}" stroke-width="2.6" stroke-linecap="round"/></svg>`, "Solar");
       if (m.predictedFrom < m.to) {
         const lines = [[0, 4, 4, 0], [0, 8, 8, 0], [0, 12, 12, 0], [4, 12, 12, 4], [8, 12, 12, 8]]
@@ -1283,7 +1324,8 @@ const CHART_LABELS = {
 };
 
 const CHART_DEFAULTS = {
-  span: "auto", resolution: "hour", sell_style: "step", show_forecast: true, show_actual: true, show_extremes: true,
+  span: "auto", resolution: "hour", sell_style: "step", sell_color: "#b388ff", solar_color: "#ffd400",
+  show_forecast: true, show_actual: true, show_extremes: true,
   dim_past: true, show_predicted: true, show_header: true, show_legend: true, price_top: 40, blend: true,
 };
 
