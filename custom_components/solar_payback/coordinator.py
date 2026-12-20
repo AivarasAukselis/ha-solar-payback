@@ -39,6 +39,8 @@ from .const import (
     CONF_GRID_IMPORT,
     CONF_GRID_IMPORT_ENERGY,
     CONF_HOUSE_LOAD,
+    CONF_PREDICTION_DAMPING,
+    CONF_PREDICTION_ENTITY,
     CONF_PRICE_LIST_ENTITY,
     CONF_RATE_SCHEDULE,
     CONF_SPOT_INCLUDES_VAT,
@@ -64,8 +66,10 @@ from .engine import Engine, Inputs
 from .prices import (
     PriceSlot,
     apply_interval,
+    dampen,
     fetch_energyzero_prices,
     fetch_nordpool_prices,
+    predictions_after,
     read_entity_prices,
     slot_at,
 )
@@ -106,6 +110,10 @@ class SolarPaybackCoordinator(DataUpdateCoordinator[None]):
         self.price_slots: list[PriceSlot] = []
         self.price_source: str = PRICE_SOURCE_NONE
         self._price_list_entity: str | None = entry.options.get(CONF_PRICE_LIST_ENTITY) or None
+        # Predicted prices after the published ones: Predbat forecast only, never the money.
+        self.predicted_slots: list[PriceSlot] = []
+        self._prediction_entity: str | None = entry.options.get(CONF_PREDICTION_ENTITY) or None
+        self._prediction_damping = float(entry.options.get(CONF_PREDICTION_DAMPING) or 0) / 100
         self.grid_source: str = GRID_SOURCE_POWER
 
         options = entry.options
@@ -153,6 +161,12 @@ class SolarPaybackCoordinator(DataUpdateCoordinator[None]):
             self._unsubs.append(
                 async_track_state_change_event(
                     self.hass, [self._price_list_entity], self._async_price_list_changed
+                )
+            )
+        if self._prediction_entity:
+            self._unsubs.append(
+                async_track_state_change_event(
+                    self.hass, [self._prediction_entity], self._async_prediction_changed
                 )
             )
         self.config_entry.async_create_background_task(
@@ -236,6 +250,28 @@ class SolarPaybackCoordinator(DataUpdateCoordinator[None]):
             self.price_slots = [s for s in self.price_slots if s.end > now]
             if not self.price_slots:
                 self.price_source = PRICE_SOURCE_NONE
+        self._refresh_predictions()
+
+    def _refresh_predictions(self) -> None:
+        """Predicted spot prices for the time after the last published slot.
+
+        Read from the prediction sensor (e.g. EPEX Predictor, set up without
+        surcharge and tax, so it gives the bare spot price excl. VAT).
+        """
+        if not self._prediction_entity:
+            self.predicted_slots = []
+            return
+        slots = read_entity_prices(self.hass, self._prediction_entity, False, self._vat_for)
+        if not slots:
+            # Keep the last prediction until the sensor is back, minus what is
+            # over or has been published meanwhile.
+            self.predicted_slots = predictions_after(
+                self.price_slots, self.predicted_slots, dt_util.utcnow()
+            )
+            return
+        slots = apply_interval(slots, lambda day: self.engine.schedule.at(day).price_interval)
+        slots = predictions_after(self.price_slots, slots, dt_util.utcnow())
+        self.predicted_slots = dampen(slots, self._prediction_damping)
 
     async def _async_quarter_hour(self, now: datetime) -> None:
         await self.async_refresh_prices()
@@ -248,17 +284,37 @@ class SolarPaybackCoordinator(DataUpdateCoordinator[None]):
             self.hass, self.async_refresh_prices(), f"{DOMAIN} price list update"
         )
 
+    @callback
+    def _async_prediction_changed(self, event: Event[EventStateChangedData]) -> None:
+        # Only re-read the prediction; published prices refresh on their own schedule.
+        self._refresh_predictions()
+        self.async_notify()
+
+    @property
+    def predicted_from(self) -> datetime | None:
+        """Start of the first predicted slot in the forecast, if any."""
+        return self.predicted_slots[0].start if self.predicted_slots else None
+
     def forecast(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Import and export price per slot (EUR/kWh) in Predbat's raw_today format."""
+        """Import and export price per slot (EUR/kWh) in Predbat's raw_today format.
+
+        Published slots first, then predicted ones (marked ``predicted: true``).
+        """
         imports: list[dict[str, Any]] = []
         exports: list[dict[str, Any]] = []
-        for slot in self.price_slots:
+        known = [(slot, False) for slot in self.price_slots]
+        predicted = [(slot, True) for slot in self.predicted_slots]
+        for slot, is_predicted in known + predicted:
             start = dt_util.as_local(slot.start)
             rise, sets = self._sun_times(start)
             p_in, p_out = self.engine.slot_prices(start, slot.spot_excl_vat, rise, sets)
             end = dt_util.as_local(slot.end).isoformat()
-            imports.append({"start": start.isoformat(), "end": end, "value": round(p_in, 5)})
-            exports.append({"start": start.isoformat(), "end": end, "value": round(p_out, 5)})
+            item_in = {"start": start.isoformat(), "end": end, "value": round(p_in, 5)}
+            item_out = {"start": start.isoformat(), "end": end, "value": round(p_out, 5)}
+            if is_predicted:
+                item_in["predicted"] = item_out["predicted"] = True
+            imports.append(item_in)
+            exports.append(item_out)
         return imports, exports
 
     def _read_spot_price(self, now: datetime) -> float | None:

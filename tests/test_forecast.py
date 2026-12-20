@@ -251,3 +251,162 @@ async def test_nordpool_hourly_then_quarter_hour_from_new_year(hass: HomeAssista
     assert "2026-12-31T18:15:00+01:00" not in by_start
     # 1 Jan 18:15 = own quarter price 0.110
     assert by_start["2027-01-01T18:15:00+01:00"] == pytest.approx((0.110 + 0.016529 + 0.08802) * 1.21, abs=1e-5)
+
+
+# ------------------------------------------------------- price predictions
+from custom_components.solar_payback.prices import dampen, predictions_after  # noqa: E402
+
+
+def hours(start, prices, minutes=60):
+    return [PriceSlot(start + timedelta(minutes=minutes * i), start + timedelta(minutes=minutes * (i + 1)), p)
+            for i, p in enumerate(prices)]
+
+
+def test_predictions_after_published_end():
+    known = hours(datetime(2026, 12, 20, 10, tzinfo=UTC), [0.1, 0.1])  # until 12:00
+    predicted = hours(datetime(2026, 12, 20, 9, tzinfo=UTC), [0.5] * 6)  # 09:00-15:00
+    out = predictions_after(known, predicted, datetime(2026, 12, 20, 10, 30, tzinfo=UTC))
+    assert [s.start.hour for s in out] == [12, 13, 14]  # never overlaps a published price
+    # nothing published: from the current quarter hour; slots that are over are dropped
+    out = predictions_after([], hours(datetime(2026, 12, 20, 9, tzinfo=UTC), [0.5] * 16, 15),
+                            datetime(2026, 12, 20, 10, 20, tzinfo=UTC))
+    assert out[0].start == datetime(2026, 12, 20, 10, 15, tzinfo=UTC) and len(out) == 11
+
+
+def test_dampen_towards_daily_average():
+    day1 = hours(datetime(2026, 12, 21, 8, tzinfo=UTC), [0.10, 0.30])  # mean 0.20
+    day2 = hours(datetime(2026, 12, 22, 8, tzinfo=UTC), [0.40, 0.60])  # mean 0.50
+    out = dampen(day1 + day2, 0.5)
+    assert [s.spot_excl_vat for s in out] == pytest.approx([0.15, 0.25, 0.45, 0.55])
+    assert [s.start for s in out] == [s.start for s in day1 + day2]
+    assert dampen(day1, 0) == day1
+    assert [s.spot_excl_vat for s in dampen(day1, 1)] == pytest.approx([0.20, 0.20])
+
+
+# Bare rates, so the export value of a slot is exactly its spot price.
+BARE = [{"from": "2026-01-01", "energy_tax": 0.1, "purchase_fee": 0.0, "vat": 0.0, "net_metering": False}]
+
+
+def set_prediction(hass, value_for):
+    """Fake EPEX Predictor 'Price prediction' sensor: quarter hours from today 00:00 for 3 days."""
+    today = dt_util.start_of_local_day()
+    prices = []
+    for i in range(3 * 96):
+        t = today + timedelta(minutes=15 * i)
+        prices.append({"startsAt": t.isoformat(), "total": value_for(t)})
+    hass.states.async_set("sensor.epex_prediction", str(prices[0]["total"]), {
+        "prices": prices, "knownUntil": (today + timedelta(days=1)).isoformat(),
+        "unit_of_measurement": "€/kWh"})
+
+
+def day_night(t):
+    return 0.30 if dt_util.as_local(t).hour >= 12 else 0.10  # daily mean 0.20
+
+
+async def test_prediction_fills_tomorrow_until_published(hass: HomeAssistant, freezer) -> None:
+    await hass.config.async_update(time_zone="Europe/Amsterdam")
+    freezer.move_to("2026-12-20 11:00:00+01:00")
+    nordpool_service(hass, [])
+    set_prediction(hass, day_night)
+    set_sources(hass)
+    await setup_with(hass, BARE, {"price_prediction_entity": "sensor.epex_prediction"})
+    await tick(hass, freezer, 20)
+
+    exp = hass.states.get("sensor.solar_battery_export_price_forecast")
+    assert exp.attributes["source"] == "nordpool"
+    assert exp.attributes["predicted_from"] == "2026-12-21T00:00:00+01:00"
+    raw = exp.attributes["raw_today"]
+    published = [s for s in raw if not s.get("predicted")]
+    predicted = [s for s in raw if s.get("predicted")]
+    assert len(published) == 96 and all(s["start"].startswith("2026-12-20") for s in published)
+    assert predicted[0]["start"] == "2026-12-21T00:00:00+01:00"
+    assert predicted[-1]["end"] == "2026-12-23T00:00:00+01:00"
+    assert exp.attributes["predicted_slots"] == len(predicted) == 2 * 96
+    by_start = {s["start"]: s["value"] for s in raw}
+    assert by_start["2026-12-21T18:00:00+01:00"] == pytest.approx(0.30)  # predicted
+    assert by_start["2026-12-20T18:15:00+01:00"] == pytest.approx(0.11)  # published wins today
+    imp = hass.states.get("sensor.solar_battery_import_price_forecast")
+    assert {s["start"]: s["value"] for s in imp.attributes["raw_today"]}[
+        "2026-12-21T18:00:00+01:00"] == pytest.approx(0.30 + 0.1)  # rate schedule applied
+
+    # a new prediction is picked up straight away
+    set_prediction(hass, lambda t: 0.50)
+    await hass.async_block_till_done()
+    exp = hass.states.get("sensor.solar_battery_export_price_forecast")
+    assert {s["start"]: s["value"] for s in exp.attributes["raw_today"]}[
+        "2026-12-21T18:00:00+01:00"] == pytest.approx(0.50)
+
+    # 13:00: tomorrow is published and replaces the prediction
+    freezer.move_to("2026-12-20 13:00:01+01:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    await tick(hass, freezer, 20)
+    exp = hass.states.get("sensor.solar_battery_export_price_forecast")
+    assert exp.attributes["predicted_from"] == "2026-12-22T00:00:00+01:00"
+    by_start = {s["start"]: s for s in exp.attributes["raw_today"]}
+    assert by_start["2026-12-21T18:00:00+01:00"]["value"] == pytest.approx(0.10)
+    assert "predicted" not in by_start["2026-12-21T18:00:00+01:00"]
+    assert by_start["2026-12-22T18:00:00+01:00"]["predicted"] is True
+
+
+async def test_prediction_damping_and_never_used_for_money(hass: HomeAssistant, freezer) -> None:
+    await hass.config.async_update(time_zone="Europe/Amsterdam")
+    freezer.move_to("2026-12-20 11:00:00+01:00")
+    set_prediction(hass, day_night)
+    set_sources(hass, spot_incl_vat=0.121)  # no Nord Pool/EnergyZero: money uses this sensor
+    entry = await setup_with(hass, BARE, {"price_prediction_entity": "sensor.epex_prediction",
+                                          "price_prediction_damping": 50})
+    assert entry.options["price_prediction_damping"] == 50
+    await tick(hass, freezer, 20)
+
+    exp = hass.states.get("sensor.solar_battery_export_price_forecast")
+    assert exp.attributes["source"] == "none"
+    raw = exp.attributes["raw_today"]
+    assert raw and all(s["predicted"] for s in raw)
+    assert raw[0]["start"] == "2026-12-20T11:00:00+01:00"  # nothing published: from now
+    by_start = {s["start"]: s["value"] for s in raw}
+    assert by_start["2026-12-21T06:00:00+01:00"] == pytest.approx(0.15)  # 0.10 pulled halfway to 0.20
+    assert by_start["2026-12-21T18:00:00+01:00"] == pytest.approx(0.25)
+    # the savings never run on a prediction: the current price comes from the spot sensor
+    # (0.121 incl. 0 % VAT as configured by "includes VAT" -> 0.121 + tax 0.1)
+    assert float(hass.states.get("sensor.solar_battery_import_price_all_in").state) == pytest.approx(
+        0.121 + 0.1, abs=1e-4)
+
+
+async def test_no_prediction_entity_leaves_forecast_unchanged(hass: HomeAssistant, freezer) -> None:
+    await hass.config.async_update(time_zone="Europe/Amsterdam")
+    freezer.move_to("2026-12-20 11:00:00+01:00")
+    nordpool_service(hass, [])
+    set_prediction(hass, day_night)  # present, but not selected
+    set_sources(hass)
+    entry = await setup_with(hass, BARE)
+    assert "price_prediction_entity" not in entry.options
+    assert "price_prediction_damping" not in entry.options
+    await tick(hass, freezer, 20)
+    exp = hass.states.get("sensor.solar_battery_export_price_forecast")
+    assert exp.attributes["slots"] == 96 and exp.attributes["predicted_slots"] == 0
+    assert exp.attributes["predicted_from"] is None
+    assert not any("predicted" in s for s in exp.attributes["raw_today"])
+
+
+async def test_prediction_kept_while_sensor_unavailable(hass: HomeAssistant, freezer) -> None:
+    await hass.config.async_update(time_zone="Europe/Amsterdam")
+    freezer.move_to("2026-12-20 11:00:00+01:00")
+    nordpool_service(hass, [])
+    set_prediction(hass, day_night)
+    set_sources(hass)
+    await setup_with(hass, BARE, {"price_prediction_entity": "sensor.epex_prediction"})
+    await tick(hass, freezer, 20)
+    hass.states.async_set("sensor.epex_prediction", "unavailable", {})
+    await hass.async_block_till_done()
+    exp = hass.states.get("sensor.solar_battery_export_price_forecast")
+    assert exp.attributes["predicted_from"] == "2026-12-21T00:00:00+01:00"  # last prediction kept
+
+    # tomorrow is published while the prediction is still unavailable: no overlap
+    freezer.move_to("2026-12-20 13:00:01+01:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    exp = hass.states.get("sensor.solar_battery_export_price_forecast")
+    assert exp.attributes["predicted_from"] == "2026-12-22T00:00:00+01:00"
+    starts = [s["start"] for s in exp.attributes["raw_today"]]
+    assert len(starts) == len(set(starts))
